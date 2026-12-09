@@ -164,5 +164,65 @@ class Report(unittest.TestCase):
             self.assertIn("Best placement: living", out)
 
 
+class RouterPoll(unittest.TestCase):
+    def test_outage_is_logged_and_polling_goes_on(self):
+        import argparse, contextlib, io, json, tempfile, urllib.error
+        from unittest import mock
+        phone = {"mac": "aa:bb:cc:00:00:01", "name": "phone", "band": "5", "rssi": -60}
+
+        class Router:
+            url = "http://router.invalid"
+            replies = [[phone], urllib.error.URLError("timed out"), OSError("no route"), [phone]]
+            logged_out = False
+
+            def clients(self):
+                reply = self.replies.pop(0)
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+
+            def logout(self):
+                self.logged_out = True
+
+        router, naps = Router(), []
+
+        def nap(_):
+            naps.append(1)
+            if len(naps) == 4:
+                raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "router.jsonl"
+            args = argparse.Namespace(once=False, out=str(out), interval=30)
+            with mock.patch.object(ww, "load_router_config", lambda a: router), \
+                    mock.patch.object(ww.time, "sleep", nap), contextlib.redirect_stdout(io.StringIO()):
+                ww.cmd_router(args)
+            recs = [json.loads(line) for line in out.read_text().splitlines()]
+        events = [r["event"] for r in recs if r["kind"] == "event"]
+        self.assertEqual(len([r for r in recs if r["kind"] == "clients"]), 2)
+        self.assertEqual(len(events), 2, events)   # one line per outage, and the phone never "dropped"
+        self.assertIn("router unreachable", events[0])
+        self.assertEqual(events[1], "router reachable again")
+        self.assertTrue(router.logged_out)
+
+    def test_once_reports_an_unreachable_router(self):
+        import argparse, urllib.error
+        from unittest import mock
+
+        class Router:
+            url = "http://router.invalid"
+
+            def clients(self):
+                raise urllib.error.URLError("refused")
+
+            def logout(self):
+                pass
+
+        with mock.patch.object(ww, "load_router_config", lambda a: Router()):
+            with self.assertRaises(SystemExit) as stop:
+                ww.cmd_router(argparse.Namespace(once=True, out=None, interval=30))
+        self.assertIn("can't reach http://router.invalid", str(stop.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

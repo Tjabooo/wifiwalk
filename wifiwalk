@@ -502,7 +502,10 @@ def cmd_router(a):
     r = load_router_config(a)
     try:
         if a.once:
-            clients = r.clients()
+            try:
+                clients = r.clients()
+            except (urllib.error.URLError, OSError) as e:
+                sys.exit(f"wifiwalk: can't reach {r.url}: {getattr(e, 'reason', e)}")
             print(f"{'device':<28} {'band':>5} {'RSSI':>6}  {'':<5} {'tx/rx Mb/s':>12}  connected")
             for c in clients:
                 print(f"{c['name'][:28]:<28} {c['band']:>5} {fmt(c['rssi']):>6}  {verdict(c['rssi']):<5}"
@@ -510,10 +513,26 @@ def cmd_router(a):
             return
         path = Path(a.out) if a.out else STATE / f"router-{datetime.now():%Y%m%d-%H%M}.jsonl"
         print(f"Polling {r.url} every {a.interval}s. Log: {path}  (Ctrl-C stops)")
-        seen = {}
+        seen, down = {}, False
         while True:
-            cl = {c["mac"]: c for c in r.clients()}
+            # A router that doesn't answer (reboot, Wi-Fi drop) is logged once and polled again:
+            # this log is meant to run for hours. A refused login still stops the run (SystemExit),
+            # so an outage never turns into repeated failed logins.
+            try:
+                cl = {c["mac"]: c for c in r.clients()}
+            except (urllib.error.URLError, OSError) as e:
+                if not down:
+                    down, t = True, now()
+                    ev = f"router unreachable ({getattr(e, 'reason', e)})"
+                    append(path, {"kind": "event", "time": t, "event": ev})
+                    print(f"{t[11:19]}  {ev}")
+                time.sleep(a.interval)
+                continue
             t = now()
+            if down:
+                down = False
+                append(path, {"kind": "event", "time": t, "event": "router reachable again"})
+                print(f"{t[11:19]}  router reachable again")
             append(path, {"kind": "clients", "time": t, "clients": list(cl.values())})
             for mac, c in cl.items():
                 old = seen.get(mac)
